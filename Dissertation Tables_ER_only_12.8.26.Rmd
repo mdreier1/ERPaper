@@ -1,0 +1,715 @@
+---
+title: "Dissertation Demographics"
+author: "Melissa Dreier"
+date: "2026-12-8"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r loaddata, include=FALSE} 
+
+.libPaths("C:/Users/Missy Dreier/Documents") # set library path
+
+# set working directory
+#setwd("C:/Users/Missy Dreier/Box/The Hamilton Lab/Ongoing Studies/PLUS2/Data/Final Datasets/EMA/Raw Data Merged")
+
+EMA <- read.csv("C:/Users/Missy Dreier/Box/The Hamilton Lab/Ongoing Studies/PLUS2/Data/Final Datasets/EMA/Raw Data Merged/PLUS-2 EMA Long Format.csv") # load main dataset
+
+
+# baseline data
+
+BL <- read.csv("C:/Users/Missy Dreier/Box/The Hamilton Lab/Ongoing Studies/PLUS2/Data/Final Datasets/Baseline and CSSRS/Raw Data/PLUS-2_Baseline_Survey.csv")
+
+# CSSRS
+
+cssrs <- read.csv("C:/Users/Missy Dreier/Box/The Hamilton Lab/Ongoing Studies/PLUS2/Data/Final Datasets/Baseline and CSSRS/Raw Data/PLUS-2_Baseline_CSSRS_multiselect.csv")
+
+library(tidyverse)
+library(flextable)
+library(tidyr)
+library(psych)
+library(MplusAutomation)
+
+library(lme4)
+
+```
+
+
+
+```{r cleandata, include=F}
+
+
+#################### clean data ####################
+
+
+EMA$pid <- as.numeric(EMA$pid)
+
+EMA <- subset(EMA, pid >= 2223) # subset to only my participants
+
+
+EMA$pid <- as.factor(EMA$pid) # make ID a factor
+
+
+## combine date and time to create "hours since study start" for tinterval in MPLUS
+
+EMA$submit_datetime_str <- paste(EMA$date, EMA$Survey.Submitted.Time) # bind date and time
+
+EMA$submit_datetime <- as.POSIXct(EMA$submit_datetime_str, format = "%Y-%m-%d %H:%M:%S") # ensure correct date format
+
+## create hours since study start variable
+
+EMA <- EMA %>% 
+  group_by(pid) %>%
+  mutate(study_start_datetime = min(submit_datetime, na.rm=T),
+         hours_since_study_start = floor(as.numeric(difftime(submit_datetime, study_start_datetime, units = "hours")))) %>%
+  ungroup()
+
+## sort data by pid and chronologically for each participant 
+
+EMA <- EMA %>%
+  group_by(pid) %>%
+  arrange(pid, hours_since_study_start)
+
+
+#################### additional cleaning for later ###################################################
+
+################### ERSM/ERIRL vars #######################
+
+
+## score ERSM negative
+EMA <- EMA %>%
+  mutate(across(starts_with("ERSM_"), ~ as.numeric(as.character(.x)))) # make ERSM vars numeric
+
+
+items <- EMA[, c("ERSM_1", "ERSM_2", "ERSM_4", "ERSM_6")]
+
+EMA$ERSM_sum <- rowSums(items, na.rm = TRUE)
+EMA$ERSM_sum[rowSums(!is.na(items)) == 0] <- NA # imputes NA if none were answered
+
+
+
+########## cleaning of emotion reg vars #################
+
+EMA$sm_emoreg <- as.numeric(EMA$sm_emoreg)
+
+
+################ recode ER strategy to include doing nothing if had negative experience but no ER strategy #########
+
+
+
+### SM ER
+EMA$sm_emoreg <- as.numeric(EMA$sm_emoreg)
+
+EMA$ERStrategy <- as.numeric(EMA$sm_emoreg)
+
+EMA$ERSM_yn <- ifelse(EMA$ERSM_sum > 0, 1, 0)
+
+
+EMA$ERStrategy_recode <- ifelse(EMA$sm_emoreg==11 & EMA$ERSM_yn > 0, 10, EMA$sm_emoreg)
+
+EMA$ERStrategy_recode <- ifelse(EMA$ERStrategy_recode==11 & EMA$ERSM_yn==0, NA, EMA$ERStrategy_recode) # code "did not have a negative SM experience" as NA
+
+EMA$ERStrategy_recode <- as.factor(EMA$ERStrategy_recode)
+
+EMA$ERStrategy_recode <- relevel(as.factor(EMA$ERStrategy_recode), ref = "10")
+str(EMA$ERStrategy_recode)
+
+
+### plain ER strategy without recoding
+
+EMA$ERStrategy <- ifelse(EMA$sm_emoreg==11, NA, EMA$sm_emoreg) # code "did not have a negative SM experience" as NA
+
+EMA$ERStrategy <- as.factor(EMA$ERStrategy)
+
+EMA$sm_emoreg <- as.factor(EMA$sm_emoreg)
+
+EMA$pid <- as.factor(EMA$pid) # change var name of ID to ID (and make it a factor again)
+
+
+
+#################### additional cleaning for later ###################################################
+
+########## cleaning of emotion reg vars #################
+
+EMA$sm_emoreg <- as.numeric(EMA$sm_emoreg)
+
+EMA$ERStrategy <- ifelse(EMA$sm_emoreg==11, NA, EMA$sm_emoreg) # code "did not have a negative SM experience" as NA
+
+EMA$ERStrategy <- as.factor(EMA$ERStrategy)
+
+EMA$pid <- as.factor(EMA$pid) # change var name of ID to ID (and make it a factor again)
+
+
+
+```
+
+
+
+
+
+
+```{r, include=F, warning=F, message=F}
+
+######################## merge on BL & CSSRS #######################
+
+############ compare baseline characteristics ##################
+
+###### merge BL & CSSRS #########
+cssrs <- cssrs %>% rename("pid" = "ID")
+BL <- BL %>% rename("pid" = "ID")
+
+cssrs$pid <- as.factor(cssrs$pid)
+BL$pid <- as.factor(BL$pid)
+
+EMA_cssrs <- left_join(EMA, cssrs, by = "pid")
+data <- left_join(EMA_cssrs, BL, by = "pid")
+
+
+
+## create scores for measures
+data_score <- data %>%
+  ungroup() %>%
+  mutate(
+    MFQ_total = rowSums(
+      select(., "MFQ_1":"MFQ_33"),
+      na.rm = TRUE
+    )
+    
+  )
+
+########################## create wide dataset - 1 row per person ################
+
+data_wide <- data_score %>%
+  group_by(pid) %>%
+  slice(1) %>%
+  ungroup()
+
+### cssrs scoring BXS #
+
+### create yes/no variable for any SI ##
+
+data_wide <- data_wide %>%
+  mutate(
+    cssrs_SI_any = case_when(
+      rowSums(select(., matches("^cssrs_SI.*\\.")) == 1, na.rm = TRUE) > 0 ~ 1,
+      rowSums(!is.na(select(., matches("^cssrs_SI.*\\.")))) > 0 ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+
+#make factor & change levels to be readable
+
+data_wide$cssrs_SI_any <- as.factor(data_wide$cssrs_SI_any)
+levels(data_wide$cssrs_SI_any) <-  c("No", "Yes")
+
+
+
+### create yes/no variable for attempts ###
+
+data_wide$attempt <- ifelse(data_wide$SB1_AA==1 | data_wide$SB1_IA1==1 | 
+                                    data_wide$SB_ABA1==1, "Yes", "No")
+
+##### change NSSI factor levels #######
+data_wide$NSSI_1A <- as.factor(data_wide$NSSI_1A)
+levels(data_wide$NSSI_1A) <-  c("No", "Yes")
+
+
+```
+
+```{r, include=F, message=F, warning=F}
+
+############################# overall sample demos/characteristics ######################################
+
+### make multiracial variable
+
+data_wide$multiracial <- ifelse(rowSums(data_wide[, c("Race_1", "Race_2", "Race_3", "Race_7", "Race_4", "Race_5", "Race_6")], na.rm = T) >= 2, 1, 0)
+
+
+
+n_white <- n_distinct(which(data_wide$Race_5==1 & data_wide$multiracial==0))
+
+n_white # get number white
+
+n_white / nrow(data_wide) # get percent white
+
+n_female <- n_distinct(which(data_wide$Sex==0))
+
+n_female # number female
+
+n_female / nrow(data_wide) # percent female
+
+
+mean(data_wide$Age, na.rm = T)
+sd(data_wide$Age, na.rm = T)
+
+
+################ clean sexual orientation or gender ###################################
+
+### change individuals with responses where free text was actually as response
+data_wide[data_wide$pid == 2228, "SexOrientation"] <- 0
+data_wide[data_wide$pid == 2254, "Race_2"] <- 1
+data_wide[data_wide$pid == 2254, "Race_7"] <- NA
+
+
+data_wide$Sexorient_clean <- ifelse(data_wide$SexOrientation==0, 0, 
+                                    ifelse(is.na(data_wide$SexOrientation), NA, 1)) # clean into heterosexual vs. not, 0 = heterosexual
+
+data_wide$Gender_11_clean <- ifelse(data_wide$Gender_11=="", NA, 1)
+
+table(data_wide$Sexorient_clean)
+
+## create new transgender variable
+
+data_wide$everything_but_girl <- ifelse(rowSums(data_wide[, c("Gender_2", "Gender_3", "Gender_4", "Gender_5", "Gender_6", "Gender_7", "Gender_8", 
+                                                    "Gender_9", "Gender_10", "Gender_11_clean")], na.rm = T) >= 1, 1, 
+                                        ifelse(is.na(rowSums(data_wide[, c("Gender_1", "Gender_2", "Gender_3", "Gender_4", "Gender_5", "Gender_6", "Gender_7", "Gender_8", 
+                                                    "Gender_9", "Gender_10", "Gender_11_clean")], na.rm = T)), NA, 0))
+
+data_wide$everything_but_boy <- ifelse(rowSums(data_wide[, c("Gender_1", "Gender_3", "Gender_4", "Gender_5", "Gender_6", "Gender_7", "Gender_8", 
+                                                    "Gender_9", "Gender_10", "Gender_11_clean")], na.rm = T) >= 1, 1,
+                                       ifelse(is.na(rowSums(data_wide[, c("Gender_1", "Gender_2", "Gender_3", "Gender_4", "Gender_5", "Gender_6", "Gender_7", "Gender_8", 
+                                                    "Gender_9", "Gender_10", "Gender_11_clean")], na.rm = T)), NA, 0))
+
+data_wide$Trans_clean <- ifelse(!is.na(data_wide$everything_but_girl) & data_wide$Sex==0 & data_wide$everything_but_girl==0 | (!is.na(data_wide$everything_but_girl) & data_wide$Sex==1  & data_wide$everything_but_boy==0), "Cisgender", 
+                                ifelse(is.na(data_wide$everything_but_boy) | is.na(data_wide$everything_but_girl), "Not reported", "Transgender"))
+
+table(data_wide$Transgender)
+
+
+data_wide <- data_wide %>%
+  mutate(gender_clean = case_when(
+    is.na(rowSums(data_wide[, c("Gender_1", "Gender_2", "Gender_3", "Gender_4", "Gender_5", "Gender_6", "Gender_7", "Gender_8", 
+                                                    "Gender_9", "Gender_10", "Gender_11_clean")], na.rm = T)) ~ "Not reported",
+    !is.na(Gender_1) & everything_but_girl==0 & Sex==0 ~ "Cisgender Girl",
+    !is.na(Gender_2) & everything_but_boy==0 & Sex==1 ~ "Cisgender Boy",
+    !is.na(Gender_1) & everything_but_girl==0 & Sex==1 ~ "Transgender Girl",
+    !is.na(Gender_2) & everything_but_boy==0 & Sex==0 ~ "Transgender Boy",
+    .default = "Nonbinary"
+  ))
+
+table(data_wide$gender_clean)
+
+
+
+########################## cronbach alphas #########################
+
+MFQ <- data_wide %>% select("MFQ_1":"MFQ_33") # pull MFQ vars
+
+psych::alpha(MFQ) # .93
+
+
+
+############ averages/numbers ##################
+
+mean(data_wide$MFQ_total, na.rm = T) # 20.32
+sd(data_wide$MFQ_total, na.rm = T) # 13.45
+min(data_wide$MFQ_total, na.rm = T) # 0
+max(data_wide$MFQ_total, na.rm = T) # 66
+
+
+table(data_wide$cssrs_SI_any) # n = 79
+
+table(data_wide$attempt) # n = 31
+
+table(data_wide$NSSI_1A) # n = 61
+
+# clean SI var - EMA
+
+data$SI_clean = ifelse(data$SI_Passive==1 | data$SI_Active==1 | data$SI_Active==2 | data$SI_Method==1 | data$SI_Method==2, 1, 0)
+
+table(data$SI_clean) # 324 prompts
+
+SI_summary <- data %>%
+  group_by(pid) %>%
+  summarise(SI_sum = sum(SI_clean, na.rm = T)) %>%
+  mutate(SI_yn = ifelse(SI_sum > 0, "Yes", "No"))
+
+table(SI_summary$SI_yn)
+
+
+#################################   SES ###########################################
+
+
+mean(data_wide$SES_Society, na.rm=T) # 5.33
+sd(data_wide$SES_Society, na.rm=T) # 1.69
+
+min(data_wide$SES_Society, na.rm=T) # 1
+max(data_wide$SES_Society, na.rm=T) # 10
+
+############################## clean race variable ##############################
+
+### create cleaned race var - race vars are out of order, which is why I have it look like 1-6 (7 is in the middle)
+
+data_wide <- data_wide %>% 
+  mutate(race_clean = case_when(
+    rowSums(select(., "Race_1":"Race_6"), na.rm=T) > 1 ~ "Multiracial",
+        !is.na(Race_1) & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "American Indian/Alaska Native",
+        !is.na(Race_2) & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "Asian",
+        !is.na(Race_3) & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "Black",
+        !is.na(Race_4) & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "HPI",
+        !is.na(Race_5)  & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "White",
+        !is.na(Race_6)  & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "Hispanic",
+        !is.na(Race_7)  & rowSums(select(., "Race_1":"Race_6"), na.rm=T) == 1 ~ "Other",
+        .default = "Not reported"
+        
+    
+  ))
+
+table(data_wide$race_clean)
+
+data_race <- data_wide %>% select("Race_1":"Race_6")
+
+```
+
+
+```{r, include=F, message = F, warning = F}
+
+## Age 
+
+mean(data_wide$Age, na.rm=T)
+sd(data_wide$Age, na.rm=T)
+
+## Race
+table(data_wide$race_clean)
+
+## sex
+table(data_wide$Sex)
+
+## gender
+table(data_wide$gender_clean)
+
+## sexual orientation
+table(data_wide$Sexorient_clean)
+
+```
+
+
+
+*Table 1* Sample Demographics
+
+```{r table2, include=F, message=F, warning=F}
+
+
+############################ table ########################################################
+
+
+# === Helper functions ===
+n_pct <- function(data, condition) {
+  n <- sum(condition, na.rm = TRUE)
+  pct <- round(n / nrow(data) * 100, 2)
+  paste0(n, " (", pct, "%)")
+}
+
+mean_sd <- function(data, var) {
+  m <- round(mean(data[[var]], na.rm = TRUE), 2)
+  s <- round(sd(data[[var]], na.rm = TRUE), 2)
+  paste0(m, " (", s, ")")
+}
+
+
+# === Labels (from Age to Immigrant Status, plus your new variables) ===
+labels <- c(
+  "Age, M (SD)", "Race and Ethnicity", "American Indian/Alaska Native", "Asian",
+  "Black/African American", "Hispanic/Latino/Latina",
+  "White", "Multiracial",
+  "Not Listed", "Not reported", "Gender", "Cisgneder Girl", "Transgender Girl", "Cisgender Boy", "Transgender Boy",
+  "Nonbinary, Third Gender, or Genderfluid", "Sex", "Female", "Male", "Not reported",
+  "Sexual Orientation", "Heterosexual", "LGBQ+", "Not reported", "SES, M (SD)", "MFQ, M (SD)", "History of SI (Yes/No)", "History of Suicide Attempt", "History of NSSI"
+)
+
+# === data for data_wide ===
+
+values <- c(
+  mean_sd(data_wide, "Age"), # Age
+  
+  "", # Race/ethnicity
+  
+  n_pct(data_wide, data_wide$race_clean=="American Indian/Alaska Native"),
+  n_pct(data_wide, data_wide$race_clean=="Asian"),
+  n_pct(data_wide, data_wide$race_clean=="Black"),
+  n_pct(data_wide, data_wide$race_clean=="Hispanic"),
+  n_pct(data_wide, data_wide$race_clean=="White"),
+  n_pct(data_wide, data_wide$race_clean=="Multiracial"),
+  n_pct(data_wide, data_wide$race_clean=="Other"),
+  n_pct(data_wide, data_wide$race_clean=="Not reported"), 
+  
+  "", # Gender
+  
+  n_pct(data_wide, data_wide$gender_clean=="Cisgender Girl"),
+  n_pct(data_wide, data_wide$gender_clean=="Transgender Girl"),
+  n_pct(data_wide, data_wide$gender_clean=="Cisgender Boy"),
+  n_pct(data_wide, data_wide$gender_clean=="Transgender Boy"),
+  n_pct(data_wide, data_wide$gender_clean=="Nonbinary"),
+  
+  "", # sex
+  
+  n_pct(data_wide, data_wide$Sex=="0"),
+  n_pct(data_wide, data_wide$Sex=="1"),
+  n_pct(data_wide, is.na(data_wide$Sex)),
+  
+  
+  "", # sexual orientation
+  
+  n_pct(data_wide, data_wide$Sexorient_clean==0),
+  n_pct(data_wide, data_wide$Sexorient_clean==1),
+  n_pct(data_wide, is.na(data_wide$Sexorient_clean)),
+  
+
+  mean_sd(data_wide, "SES_Society"), # ses,
+  mean_sd(data_wide, "MFQ_total"), # MFQ
+  n_pct(data_wide, data_wide$cssrs_SI_any=="Yes"), # SI
+  n_pct(data_wide, data_wide$attempt=="Yes"), # SA
+  n_pct(data_wide, data_wide$NSSI_1A=="Yes") # NSSI,
+
+  
+)
+
+
+
+
+# === Final table ===
+demog <- data.frame(
+  Measure = labels,
+  `N, %` = values
+)
+
+
+
+```
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+
+
+flextable(demog) # make above dataframe into a nice-looking table
+
+
+```
+
+*Table 2* EMA Measures
+```{r, include=F, warning=F, message=F}
+
+
+#### helper functions ####
+
+### to create N ###
+Number <- function(data, id_var, target_var) {
+    data_new <- data %>%
+    group_by({{ id_var }}) %>%
+    summarise(has_data = any(!is.na({{ target_var }})), .groups = "drop") %>%
+    summarise(n_people = sum(has_data))
+  
+    paste0(data_new$n_people)
+}
+
+number <- function(data, var) {
+  paste0(number = n_distinct(data) - n_distinct(which(is.na(data[[var]]))))
+}
+
+MeanEMA <- function(data, id_var, target_var) {
+  data_new <-
+  data %>%
+    dplyr::group_by({{ id_var }}) %>%
+    dplyr::summarise(
+      person_mean = mean({{ target_var }}, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::filter(!is.na(person_mean)) %>%   # remove people with all NA
+    dplyr::summarise(grand_mean = round(mean(person_mean), 2)) 
+  
+  paste0(data_new$grand_mean)
+}
+
+SDEMA <- function(data, id_var, target_var) {
+  data_new <-
+  data %>%
+    dplyr::group_by({{ id_var }}) %>%
+    dplyr::summarise(
+      person_mean = mean({{ target_var }}, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::filter(!is.na(person_mean)) %>%   # remove people with all NA
+    dplyr::summarise(grand_sd = round(sd(person_mean), 2)) 
+  
+  paste0(data_new$grand_sd)
+}
+
+Range_new <- function(data, var) {
+  min <- min(data[[var]], na.rm = T)
+  max <- max(data[[var]], na.rm = T)
+  paste0(min, " - ", max)
+}
+
+icc_lmer <- function(data, var, id = "pid") {
+  f <- as.formula(paste0(var, " ~ 1 + (1|", id, ")"))
+  m <- lmer(f, data = data, REML = TRUE, na.action = na.omit)
+  vc <- as.data.frame(VarCorr(m))
+  between <- vc$vcov[vc$grp == id]      # random intercept variance
+  within  <- vc$vcov[vc$grp == "Residual"]
+  icc <- between / (between + within)
+  paste0(round(icc, 2))
+}
+
+
+measures = data.frame(
+
+
+labels <- c("Depresed Mood", "Negative ERSM", "Emotion Regulation Strategy"),
+
+
+N <- c(Number(EMA, pid, Depression), Number(EMA, pid, ERSM_sum), Number(EMA, pid, sm_emoreg)),
+
+n <- c(number(EMA, "Depression"), number(EMA, "ERSM_sum"), number(EMA, "sm_emoreg")),
+
+
+M <- c(MeanEMA(EMA, pid, Depression), MeanEMA(EMA, pid, ERSM_sum), "--"),
+
+SD <- c(SDEMA(EMA, pid, Depression), SDEMA(EMA, pid, ERSM_sum), "--"),
+
+Range <- c(Range_new(EMA, "Depression"), Range_new(EMA, "ERSM_sum"), "--"),
+
+PRange <- c("0 - 10", "0 - 6", "--"),
+
+ICC <- c(icc_lmer(EMA, "Depression"), icc_lmer(EMA, "ERSM_sum"), "--")
+
+)
+
+colnames(measures) <- c(" ", "N", "n", "M", "SD", "Range", "Possible Range", "ICC") # update column names for table
+
+
+
+
+``` 
+
+```{r, echo=F, message=F, warning=F}
+
+
+flextable(measures)
+
+
+```
+
+
+*Table 3* ERSM and ER Endorsements
+
+```{r, include = F, message=F, warning=F}
+
+# === Helper functions ===
+n_pct <- function(data, condition) {
+  n <- sum(condition, na.rm = TRUE)
+  pct <- round(n / length(which(data$Response.Type=="Submission")) * 100, 2)
+  paste0(n, " (", pct, "%)")
+}
+
+# === Helper functions ===
+n_pct_er <- function(data, var, condition) {
+  data_new <- data %>%
+    filter(condition)
+  n <- sum(round(data_new[[var]], 2), na.rm=T)
+  pct <- round(n / 3735 * 100, 2)
+  paste0(n, " (", pct, "%)")
+}
+
+
+#### edit ER variable ###
+
+EMA$ERStrategy_recode <- factor(EMA$ERStrategy_recode, levels = c(1,2,3,4,5,6,7,8,9,10),
+      labels = c(
+        "Acceptance",
+        "Problem Solving",
+        "Social Support",
+        "Reappraisal",
+        "Emotional Expression",
+        "Rumination",
+        "Cognitive Avoidance",
+        "Behavioral Avoidance",
+        "Something Else",
+        "Nothing"
+      )
+    )
+
+
+### 1) Count unique strategies per person (raw)
+unique_counts <- EMA %>%
+  group_by(pid) %>%
+  summarise(
+    n_unique_ER_strategies = n_distinct(ERStrategy_recode[!is.na(ERStrategy_recode)]),
+    .groups = "drop"
+  )
+
+### 2) Create person x strategy counts (this is your missing `er_counts`)
+er_counts <- EMA %>%
+  filter(!is.na(ERStrategy_recode), !is.na(randomized_yn)) %>%
+  group_by(pid, randomized_yn, ERStrategy_recode) %>%
+  summarise(n = dplyr::n(), .groups = "drop")
+
+### 3) Get overall strategy proportions within randomized_yn groups
+# (overall across people, using counts)
+p_yes <- er_counts %>%
+  filter(randomized_yn == 1) %>%
+  group_by(ERStrategy_recode) %>%
+  summarise(n = sum(n), .groups = "drop") %>%
+  mutate(p_yes = n / sum(n)) %>%
+  select(ERStrategy_recode, p_yes)
+
+p_no <- er_counts %>%
+  filter(randomized_yn == 0) %>%
+  group_by(ERStrategy_recode) %>%
+  summarise(n = sum(n), .groups = "drop") %>%
+  mutate(p_no = n / sum(n)) %>%
+  select(ERStrategy_recode, p_no)
+
+### 4) Weight map: how common strategy is in randomized vs nonrandomized
+# Use a small epsilon to avoid divide-by-zero if a strategy is absent in one group.
+eps <- 1e-8
+
+w_map <- full_join(p_no, p_yes, by = "ERStrategy_recode") %>%
+  mutate(
+    p_no  = tidyr::replace_na(p_no,  0),
+    p_yes = tidyr::replace_na(p_yes, 0),
+    w = (p_yes + eps) / (p_no + eps)
+  ) %>%
+  select(ERStrategy_recode, w)
+
+### 5) Apply weights to NONrandomized counts only
+er_counts_adj <- er_counts %>%
+  left_join(w_map, by = "ERStrategy_recode") %>%
+  mutate(
+    w = tidyr::replace_na(w, 1),
+    n_adj = if_else(randomized_yn == 0, n * w, as.numeric(n))
+  )
+
+
+################### table ######################
+
+labels <- c("Negative ERSM", "Negative Comparison", "FOMO", "Nervous to Post", "Sad or Hurt from Interaction", "Emotion Regulation", "Acceptance", "Behavioral Avoidance", "Cognitive Avoidance", "Emotional Expression", "Nothing", "Problem Solving", "Reappraisal", "Rumination", "Social Support", "Something Else")
+
+
+N <- c("", n_pct(EMA, EMA$ERSM_1 > 0), n_pct(EMA, EMA$ERSM_2 > 0), n_pct(EMA, EMA$ERSM_4 > 0), n_pct(EMA, EMA$ERSM_6 > 0), "",
+       
+       n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Acceptance"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Behavioral Avoidance"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Cognitive Avoidance"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Emotional Expression"), 
+       n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Nothing"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Problem Solving"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Reappraisal"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Rumination"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Social Support"), n_pct_er(er_counts_adj, "n_adj", er_counts_adj$ERStrategy_recode=="Something Else"))
+
+
+
+# === Final table ===
+counts <- data.frame(
+  "Measure" = labels,
+  "Prompt Endorsed, %" = N
+)
+
+
+```
+
+```{r, echo=F, message=F, warning=F}
+
+flextable(counts)
+
+
+
+```
+
+
